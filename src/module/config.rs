@@ -22,6 +22,7 @@ pub struct ModuleConfig {
     pub(crate) skip_producers_section: bool,
     pub(crate) skip_name_section: bool,
     pub(crate) preserve_code_transform: bool,
+    pub(crate) keep_function_bodies: bool,
     pub(crate) on_parse: Option<OnParseFn>,
     pub(crate) on_instr_loc: Option<OnInstrLocFn>,
 }
@@ -38,6 +39,7 @@ impl Clone for ModuleConfig {
             skip_producers_section: self.skip_producers_section,
             skip_name_section: self.skip_name_section,
             preserve_code_transform: self.preserve_code_transform,
+            keep_function_bodies: self.keep_function_bodies,
 
             // ... and this is left empty.
             on_parse: None,
@@ -58,6 +60,7 @@ impl fmt::Debug for ModuleConfig {
             ref skip_producers_section,
             ref skip_name_section,
             ref preserve_code_transform,
+            ref keep_function_bodies,
             ref on_parse,
             ref on_instr_loc,
         } = self;
@@ -73,6 +76,7 @@ impl fmt::Debug for ModuleConfig {
             .field("skip_producers_section", skip_producers_section)
             .field("skip_name_section", skip_name_section)
             .field("preserve_code_transform", preserve_code_transform)
+            .field("keep_function_bodies", keep_function_bodies)
             .field("on_parse", &on_parse.as_ref().map(|_| ".."))
             .field("on_instr_loc", &on_instr_loc.as_ref().map(|_| ".."))
             .finish()
@@ -233,6 +237,27 @@ impl ModuleConfig {
     /// `apply_code_transform`, whether or not the module carries DWARF.
     pub fn preserve_code_transform(&mut self, preserve: bool) -> &mut ModuleConfig {
         self.preserve_code_transform = preserve;
+        self
+    }
+
+    /// Sets a flag to whether a parse holds each function body as its bytes and
+    /// the items they name, and an emit copies those bytes with the items at
+    /// their new indices.
+    ///
+    /// Such a body has no entry block: `LocalFunction::kept_body` answers what
+    /// it names, and `Module::read_function_body` turns it into instructions. A
+    /// body is validated when it is read into instructions; the module's other
+    /// sections are validated at parse.
+    ///
+    /// Every body is read into instructions at parse all the same when the
+    /// module's instructions are followed from input to output (`on_instr_loc`,
+    /// `preserve_code_transform`, or DWARF that is rewritten), and so is a body
+    /// holding a `try` of the legacy exception handling, a typed `select`, a
+    /// reference to a type or a memory past the first.
+    ///
+    /// By default this flag is `false`.
+    pub fn keep_function_bodies(&mut self, keep: bool) -> &mut ModuleConfig {
+        self.keep_function_bodies = keep;
         self
     }
 

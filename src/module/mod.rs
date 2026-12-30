@@ -28,6 +28,8 @@ pub use crate::module::debug::ModuleDebugData;
 pub use crate::module::elements::{Element, ElementId, ModuleElements};
 pub use crate::module::elements::{ElementItems, ElementKind};
 pub use crate::module::exports::{Export, ExportId, ExportItem, ModuleExports};
+use crate::module::functions::KeptSource;
+pub use crate::module::functions::{BodyItem, KeptBody};
 pub use crate::module::functions::{FuncParams, FuncResults};
 pub use crate::module::functions::{Function, FunctionId, ModuleFunctions};
 pub use crate::module::functions::{FunctionKind, ImportedFunction, LocalFunction};
@@ -83,6 +85,8 @@ pub struct Module {
     pub(crate) config: ModuleConfig,
     /// Whether the parsed input carried any `.debug_*` section.
     pub(crate) carries_dwarf: bool,
+    /// The input the module's kept function bodies are ranges of.
+    pub(crate) kept_source: Option<KeptSource>,
 }
 
 /// Code transformation records, which is used to transform DWARF debug entries.
@@ -236,10 +240,7 @@ impl Module {
                     ret.funcs.code_section_offset = range.start;
                 }
                 Payload::CodeSectionEntry(body) => {
-                    let validator = validator
-                        .code_section_entry(&body)?
-                        .into_validator(Default::default());
-                    local_functions.push((body, validator));
+                    local_functions.push((validator.code_section_entry(&body)?, body));
                 }
                 Payload::CustomSection(s) => {
                     let result = match s.name() {
@@ -303,11 +304,12 @@ impl Module {
 
         ret.carries_dwarf = !debug_sections.is_empty();
 
-        ret.parse_local_functions(
-            local_functions,
-            &mut indices,
-            config.on_instr_loc.as_ref().map(|f| f.as_ref()),
-        )
+        let on_instr_loc = config.on_instr_loc.as_ref().map(|f| f.as_ref());
+        if config.keep_function_bodies && on_instr_loc.is_none() && !ret.records_code_transform() {
+            ret.keep_local_functions(wasm, local_functions, &mut indices)
+        } else {
+            ret.parse_local_functions(local_functions, &mut indices, on_instr_loc)
+        }
         .context("failed to parse code section")?;
 
         ret.parse_debug_sections(debug_sections)
@@ -318,6 +320,9 @@ impl Module {
 
         if let Some(on_parse) = &config.on_parse {
             on_parse(&mut ret, &indices)?;
+        }
+        if let Some(source) = &mut ret.kept_source {
+            source.indices = indices;
         }
 
         log::debug!("parse complete");
@@ -348,6 +353,10 @@ impl Module {
         let mut ref_funcs: IdHashSet<crate::Function> = IdHashSet::default();
         for func in self.funcs.iter() {
             if let FunctionKind::Local(local) = &func.kind {
+                if let Some(body) = local.kept_body() {
+                    ref_funcs.extend(body.ref_funcs());
+                    continue;
+                }
                 struct RefFuncVisitor<'a> {
                     set: &'a mut IdHashSet<crate::Function>,
                 }
@@ -463,6 +472,7 @@ impl Module {
     pub fn emit_wasm(&mut self) -> Vec<u8> {
         log::debug!("start emit");
 
+        self.read_function_bodies_of_a_moved_memory();
         self.ensure_func_declarations();
 
         let indices = &mut IdsToIndices::default();

@@ -5,11 +5,12 @@ use std::ops::Range;
 
 use anyhow::{bail, Context};
 use wasm_encoder::Encode;
-use wasmparser::{FuncValidator, FunctionBody, ValidatorResources};
+use wasmparser::{FuncToValidate, FuncValidator, FunctionBody, ValidatorResources};
 
 #[cfg(feature = "parallel")]
 use rayon::prelude::*;
 
+mod kept_body;
 mod local_function;
 
 use crate::emit::{Emit, EmitContext};
@@ -21,8 +22,10 @@ use crate::parse::IndicesToIds;
 use crate::tombstone_arena::{Id, Tombstone, TombstoneArena};
 use crate::ty::TypeId;
 use crate::ty::ValType;
-use crate::{ExportItem, FunctionBuilder, InstrSeqBuilder, LocalId, Memory, MemoryId};
+use crate::{ExportItem, FunctionBuilder, ImportKind, InstrSeqBuilder, LocalId, Memory, MemoryId};
 
+pub(crate) use self::kept_body::KeptSource;
+pub use self::kept_body::{BodyItem, KeptBody};
 pub use self::local_function::LocalFunction;
 
 /// A function identifier.
@@ -334,10 +337,182 @@ impl Module {
         Ok(())
     }
 
+    /// Add the arguments and the locals `body` declares to this module's
+    /// locals, and answer the arguments.
+    fn declare_locals(
+        &mut self,
+        id: FunctionId,
+        ty: TypeId,
+        body: &FunctionBody<'_>,
+        validator: &mut FuncValidator<ValidatorResources>,
+        indices: &mut IndicesToIds,
+    ) -> Result<Vec<LocalId>> {
+        // First up, implicitly add locals for all function arguments. We also
+        // record these in the function itself for later processing.
+        let mut args = Vec::new();
+        let type_ = self.types.get(ty);
+        for ty in type_.params().iter() {
+            let local_id = self.locals.add(*ty);
+            let idx = indices.push_local(id, local_id);
+            args.push(local_id);
+            if self.config.generate_synthetic_names_for_anonymous_items {
+                let name = format!("arg{}", idx);
+                self.locals.get_mut(local_id).name = Some(name);
+            }
+        }
+
+        // Ensure that there exists a `Type` for the function's entry
+        // block. This is required because multi-value blocks reference a
+        // `Type`, however function entry's type is implicit in the
+        // encoding, and doesn't already exist in the `ModuleTypes`.
+        let results = type_.results().to_vec();
+        self.types.add_entry_ty(&results);
+
+        // Next up comes all the locals of the function.
+        let mut locals_reader = body.get_locals_reader()?;
+        for _ in 0..locals_reader.get_count() {
+            let pos = locals_reader.original_position();
+            let (count, ty) = locals_reader.read()?;
+            validator.define_locals(pos, count, ty)?;
+            let ty = ValType::from_wasmparser(&ty, indices, 0)?;
+            for _ in 0..count {
+                let local_id = self.locals.add(ty);
+                let idx = indices.push_local(id, local_id);
+                if self.config.generate_synthetic_names_for_anonymous_items {
+                    let name = format!("l{}", idx);
+                    self.locals.get_mut(local_id).name = Some(name);
+                }
+            }
+        }
+        Ok(args)
+    }
+
+    /// Hold the locally defined functions of `wasm` as the bytes of their
+    /// bodies, and read into instructions the ones no kept body holds.
+    pub(crate) fn keep_local_functions(
+        &mut self,
+        wasm: &[u8],
+        functions: Vec<(FuncToValidate<ValidatorResources>, FunctionBody<'_>)>,
+        indices: &mut IndicesToIds,
+    ) -> Result<()> {
+        let (Some((first, body)), Some((_, last))) = (functions.first(), functions.last()) else {
+            return Ok(());
+        };
+        let input = body.range().start..last.range().end;
+        let source = KeptSource {
+            bytes: wasm[input.clone()].to_vec(),
+            offset: input.start,
+            features: first.features,
+            resources: first.resources.clone(),
+            indices: IndicesToIds::default(),
+        };
+
+        let ids = &*indices;
+        let bodies = maybe_parallel!(functions.(into_iter | into_par_iter))
+            .map(|(validator, body)| {
+                let place = (validator.index, validator.ty);
+                let kept = KeptBody::read(&body, place, input.start, ids)?;
+                Ok((validator, body, kept))
+            })
+            .collect::<Result<Vec<_>>>()?;
+
+        for (validator, body, kept) in bodies {
+            let id = indices.get_func(validator.index)?;
+            let ty = self.funcs.arena[id].ty();
+            let func = match kept {
+                Some(kept) => LocalFunction::keep(ty, kept),
+                None => {
+                    let mut validator = validator.into_validator(Default::default());
+                    let args = self.declare_locals(id, ty, &body, &mut validator, indices)?;
+                    LocalFunction::parse(self, indices, id, ty, args, body, None, validator)?
+                }
+            };
+            self.funcs.arena[id].kind = FunctionKind::Local(func);
+        }
+        self.kept_source = Some(source);
+        Ok(())
+    }
+
+    /// Read the body of `id` into instructions when it is held as its bytes
+    /// (`ModuleConfig::keep_function_bodies`). A function already read, or
+    /// imported, stays as it is.
+    pub fn read_function_body(&mut self, id: FunctionId) -> Result<()> {
+        let FunctionKind::Local(func) = &mut self.funcs.arena[id].kind else {
+            return Ok(());
+        };
+        let ty = func.ty();
+        let Some(kept) = func.kept.take() else {
+            return Ok(());
+        };
+        let mut source = self
+            .kept_source
+            .take()
+            .context("a kept body has the input it is a range of")?;
+        let read = self.read_kept_body(id, ty, &kept, &mut source);
+        self.kept_source = Some(source);
+        let (func, answer) = match read {
+            Ok(func) => (func, Ok(())),
+            Err(error) => (LocalFunction::keep(ty, *kept), Err(error)),
+        };
+        self.funcs.arena[id].kind = FunctionKind::Local(func);
+        answer
+    }
+
+    fn read_kept_body(
+        &mut self,
+        id: FunctionId,
+        ty: TypeId,
+        kept: &KeptBody,
+        source: &mut KeptSource,
+    ) -> Result<LocalFunction> {
+        let mut validator = FuncToValidate {
+            resources: source.resources.clone(),
+            index: kept.index,
+            ty: kept.type_index,
+            features: source.features,
+        }
+        .into_validator(Default::default());
+        let mut indices = std::mem::take(&mut source.indices);
+        let body = source.body(kept);
+        let func = self
+            .declare_locals(id, ty, &body, &mut validator, &mut indices)
+            .and_then(|args| {
+                let mut func =
+                    LocalFunction::parse(self, &indices, id, ty, args, body, None, validator)?;
+                kept.follow_replaced_functions(&mut func, &indices, source)?;
+                Ok(func)
+            });
+        source.indices = indices;
+        func
+    }
+
+    /// Read into instructions each kept body whose memory is no longer the
+    /// module's first: the bytes of a kept body state its index as zero.
+    pub(crate) fn read_function_bodies_of_a_moved_memory(&mut self) {
+        let imported = self.imports.iter().find_map(|import| match import.kind {
+            ImportKind::Memory(memory) => Some(memory),
+            _ => None,
+        });
+        let first = imported.or_else(|| self.memories.iter().next().map(Memory::id));
+        let moved = self
+            .funcs
+            .iter_local()
+            .filter(|(_, func)| {
+                func.kept_body()
+                    .is_some_and(|body| body.memory().is_some() && body.memory() != first)
+            })
+            .map(|(id, _)| id)
+            .collect::<Vec<_>>();
+        for id in moved {
+            self.read_function_body(id)
+                .expect("a body that was read once reads again");
+        }
+    }
+
     /// Add the locally defined functions in the wasm module to this instance.
     pub(crate) fn parse_local_functions(
         &mut self,
-        functions: Vec<(FunctionBody<'_>, FuncValidator<ValidatorResources>)>,
+        functions: Vec<(FuncToValidate<ValidatorResources>, FunctionBody<'_>)>,
         indices: &mut IndicesToIds,
         on_instr_pos: Option<&(dyn Fn(&usize) -> InstrLocId + Sync + Send + 'static)>,
     ) -> Result<()> {
@@ -349,52 +524,16 @@ impl Module {
         // This is pretty tough to parallelize, but we can look into it later if
         // necessary and it's a bottleneck!
         let mut bodies = Vec::with_capacity(functions.len());
-        for (i, (body, mut validator)) in functions.into_iter().enumerate() {
+        for (i, (validator, body)) in functions.into_iter().enumerate() {
             let index = (num_imports + i) as u32;
             let id = indices.get_func(index)?;
+            let mut validator = validator.into_validator(Default::default());
             let ty = match self.funcs.arena[id].kind {
                 FunctionKind::Uninitialized(ty) => ty,
                 _ => unreachable!(),
             };
 
-            // First up, implicitly add locals for all function arguments. We also
-            // record these in the function itself for later processing.
-            let mut args = Vec::new();
-            let type_ = self.types.get(ty);
-            for ty in type_.params().iter() {
-                let local_id = self.locals.add(*ty);
-                let idx = indices.push_local(id, local_id);
-                args.push(local_id);
-                if self.config.generate_synthetic_names_for_anonymous_items {
-                    let name = format!("arg{}", idx);
-                    self.locals.get_mut(local_id).name = Some(name);
-                }
-            }
-
-            // Ensure that there exists a `Type` for the function's entry
-            // block. This is required because multi-value blocks reference a
-            // `Type`, however function entry's type is implicit in the
-            // encoding, and doesn't already exist in the `ModuleTypes`.
-            let results = type_.results().to_vec();
-            self.types.add_entry_ty(&results);
-
-            // Next up comes all the locals of the function.
-            let mut locals_reader = body.get_locals_reader()?;
-            for _ in 0..locals_reader.get_count() {
-                let pos = locals_reader.original_position();
-                let (count, ty) = locals_reader.read()?;
-                validator.define_locals(pos, count, ty)?;
-                let ty = ValType::from_wasmparser(&ty, indices, 0)?;
-                for _ in 0..count {
-                    let local_id = self.locals.add(ty);
-                    let idx = indices.push_local(id, local_id);
-                    if self.config.generate_synthetic_names_for_anonymous_items {
-                        let name = format!("l{}", idx);
-                        self.locals.get_mut(local_id).name = Some(name);
-                    }
-                }
-            }
-
+            let args = self.declare_locals(id, ty, &body, &mut validator, indices)?;
             bodies.push((id, body, args, ty, validator));
         }
 
@@ -467,6 +606,7 @@ impl Module {
         fid: FunctionId,
         builder_fn: impl FnOnce((&mut InstrSeqBuilder, &Vec<LocalId>)),
     ) -> Result<FunctionId> {
+        self.read_function_body(fid)?;
         let original_export_id = self
             .exports
             .get_exported_func(fid)
@@ -633,6 +773,20 @@ impl Emit for ModuleFunctions {
             .map(|(id, func, _size)| {
                 log::debug!("emit function {:?} {:?}", id, cx.module.funcs.get(id).name);
                 let mut wasm = Vec::new();
+                if let Some(kept) = func.kept_body() {
+                    let source = cx.module.kept_source.as_ref();
+                    let source = source.expect("a kept body has the input it is a range of");
+                    let body = kept.emit(source, cx.indices);
+                    body.encode(&mut wasm);
+                    return (
+                        wasm,
+                        body.len(),
+                        id,
+                        Default::default(),
+                        Default::default(),
+                        None,
+                    );
+                }
                 let mut map = if generate_map { Some(Vec::new()) } else { None };
 
                 let (locals_types, used_locals, local_indices) =

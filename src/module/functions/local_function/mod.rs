@@ -6,6 +6,7 @@ mod emit;
 use self::context::ValidationContext;
 use crate::emit::IdsToIndices;
 use crate::map::{IdHashMap, IdHashSet};
+use crate::module::functions::{BodyItem, KeptBody};
 use crate::parse::IndicesToIds;
 use crate::{ir::*, HeapType, RefType};
 use crate::{Data, DataId, FunctionBuilder, FunctionId, MemoryId, Module, Result, TypeId, ValType};
@@ -38,6 +39,10 @@ pub struct LocalFunction {
 
     /// Original function binary range.
     pub original_range: Option<Range<usize>>,
+
+    /// The body as its bytes, for a function whose instructions have not been
+    /// read (`ModuleConfig::keep_function_bodies`).
+    pub(crate) kept: Option<Box<KeptBody>>,
 }
 
 impl LocalFunction {
@@ -48,7 +53,27 @@ impl LocalFunction {
             builder,
             instruction_mapping: Vec::new(),
             original_range: None,
+            kept: None,
         }
+    }
+
+    /// A function of type `ty` whose body is held as its bytes.
+    pub(crate) fn keep(ty: TypeId, body: KeptBody) -> LocalFunction {
+        let mut func = LocalFunction::new(Vec::new(), FunctionBuilder::without_entry(ty));
+        func.kept = Some(Box::new(body));
+        func
+    }
+
+    /// The body, when it is held as its bytes: the function then has no
+    /// instructions and no arguments until `Module::read_function_body` reads
+    /// them.
+    pub fn kept_body(&self) -> Option<&KeptBody> {
+        self.kept.as_deref()
+    }
+
+    /// The body, when it is held as its bytes.
+    pub fn kept_body_mut(&mut self) -> Option<&mut KeptBody> {
+        self.kept.as_deref_mut()
     }
 
     /// Construct a new `LocalFunction`.
@@ -79,6 +104,7 @@ impl LocalFunction {
                 start: body.range().start - code_address_offset - (function_body_size_bit as usize),
                 end: body.range().end - code_address_offset,
             }),
+            kept: None,
         };
 
         let result: Vec<_> = module.types.get(ty).results().to_vec();
@@ -135,8 +161,15 @@ impl LocalFunction {
     }
 
     /// Get the id of this function's entry block.
+    ///
+    /// # Panics
+    ///
+    /// Panics for a function whose body is held as its bytes
+    /// (`LocalFunction::kept_body`).
     pub fn entry_block(&self) -> InstrSeqId {
-        self.builder.entry.unwrap()
+        self.builder
+            .entry
+            .expect("Module::read_function_body reads a kept body into instructions")
     }
 
     /// Get the block associated with the given id.
@@ -163,6 +196,9 @@ impl LocalFunction {
 
     /// Get the size of this function, in number of instructions.
     pub fn size(&self) -> u64 {
+        if let Some(body) = self.kept_body() {
+            return body.size();
+        }
         let mut v = SizeVisitor::default();
         dfs_in_order(&mut v, self, self.entry_block());
         return v.size;
@@ -191,6 +227,15 @@ impl LocalFunction {
     /// Collect the set of data segments that are used in this function via
     /// `memory.init` or `data.drop` instructions.
     pub fn used_data_segments(&self) -> IdHashSet<Data> {
+        if let Some(body) = self.kept_body() {
+            return body
+                .items()
+                .filter_map(|item| match item {
+                    BodyItem::Data(data) => Some(data),
+                    _ => None,
+                })
+                .collect();
+        }
         let mut visitor = DataSegmentsVisitor::default();
         dfs_in_order(&mut visitor, self, self.entry_block());
         return visitor.segments;

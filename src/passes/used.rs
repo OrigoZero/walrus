@@ -1,6 +1,7 @@
 use crate::const_expr::ConstOp;
 use crate::ir::*;
 use crate::map::IdHashSet;
+use crate::module::{BodyItem, KeptBody};
 use crate::ty::HeapType;
 use crate::{ConstExpr, Data, DataId, DataKind, Element, ExportItem, Function};
 use crate::{ElementId, ElementItems, ElementKind, Module, RefType, Tag, TagId, Type, TypeId};
@@ -85,6 +86,37 @@ impl Roots {
             self.elements.push(element);
         }
         self
+    }
+
+    fn push_kept_body(&mut self, body: &KeptBody) {
+        for item in body.items() {
+            match item {
+                BodyItem::Func(func) => {
+                    self.push_func(func);
+                }
+                BodyItem::Type(ty) | BodyItem::BlockType(ty) => {
+                    self.used.types.insert(ty);
+                }
+                BodyItem::Global(global) => {
+                    self.push_global(global);
+                }
+                BodyItem::Table(table) => {
+                    self.push_table(table);
+                }
+                BodyItem::Data(data) => {
+                    self.push_data(data);
+                }
+                BodyItem::Element(element) => {
+                    self.push_element(element);
+                }
+                BodyItem::Tag(tag) => {
+                    self.push_tag(tag);
+                }
+            }
+        }
+        if let Some(memory) = body.memory() {
+            self.push_memory(memory);
+        }
     }
 
     fn push_const_expr(&mut self, expr: &ConstExpr) {
@@ -220,6 +252,10 @@ impl Used {
 
                 match &func.kind {
                     FunctionKind::Local(func) => {
+                        if let Some(body) = func.kept_body() {
+                            stack.push_kept_body(body);
+                            continue;
+                        }
                         let mut visitor = UsedVisitor {
                             stack: &mut stack,
                             local_ids: Vec::new(),
